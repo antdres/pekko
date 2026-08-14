@@ -129,6 +129,12 @@ private[remote] object AeronSource {
         }
       }
     }
+
+    override def freeSessionBuffer(sessionId: Int): Unit = {
+      super.freeSessionBuffer(sessionId)
+      accumulatedBytes.remove(sessionId)
+      discardingSessions.remove(sessionId)
+    }
   }
 
   trait AeronLifecycle {
@@ -236,7 +242,7 @@ private[remote] class AeronSource(
           backoffCount -= 1
           if (backoffCount > 0) {
             Thread.onSpinWait()
-            subscriberLoop() // recursive
+            subscriberLoop(fragmentsWithoutMessage) // recursive, preserve the fragment budget across idle spins
           } else {
             delegateToTaskRunner()
           }
