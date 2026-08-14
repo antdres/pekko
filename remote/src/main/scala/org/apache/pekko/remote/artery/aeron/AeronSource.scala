@@ -120,7 +120,9 @@ private[remote] object AeronSource {
           if (total > maxMessageSize) {
             discardingSessions.add(sessionId)
             accumulatedBytes.remove(sessionId)
-            freeSessionBuffer(sessionId)
+            // release Aeron's internal buffer directly: freeSessionBuffer would also clear
+            // discardingSessions, undoing the discard latch just set above
+            super.freeSessionBuffer(sessionId)
           } else {
             accumulatedBytes.put(sessionId, total)
             super.onFragment(buffer, offset, length, header)
