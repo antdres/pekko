@@ -33,7 +33,7 @@ private[remote] class OutOfBuffersException extends RuntimeException("Out of usa
 /**
  * INTERNAL API
  */
-private[remote] class EnvelopeBufferPool(maximumPayload: Int, maximumBuffers: Int) {
+private[remote] class EnvelopeBufferPool(val maximumPayload: Int, maximumBuffers: Int) {
   private val availableBuffers = new ManyToManyConcurrentArrayQueue[EnvelopeBuffer](maximumBuffers)
 
   def acquire(): EnvelopeBuffer = {

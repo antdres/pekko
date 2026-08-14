@@ -65,6 +65,21 @@ private[remote] object AeronSource {
     val fragmentsHandler = new Fragments(data => messageReceived = data, pool)
   }
 
+  object Fragments {
+    // Bit layout of io.aeron.protocol.DataHeaderFlyweight's BEGIN_FRAG_FLAG/END_FRAG_FLAG, part of the
+    // stable Aeron wire frame format.
+    private val BeginFragFlag: Byte = 0x80.toByte
+    private val EndFragFlag: Byte = 0x40.toByte
+  }
+
+  /**
+   * Reassembles fragmented messages like `io.aeron.FragmentAssembler`, but bounds the number of bytes
+   * accumulated per session to `pool.maximumPayload` (the configured maximum-frame-size/
+   * maximum-large-frame-size). Without this bound a peer that sends a `BEGIN_FRAG` fragment and then
+   * never sends a terminating `END_FRAG` fragment could grow the reassembly buffer without limit.
+   * Once the bound is exceeded the in-progress message is discarded and its buffer released; further
+   * continuation fragments for that session are dropped until the next `BEGIN_FRAG` fragment arrives.
+   */
   class Fragments(onMessage: EnvelopeBuffer => Unit, pool: EnvelopeBufferPool)
       extends FragmentAssembler(new FragmentHandler {
         override def onFragment(aeronBuffer: DirectBuffer, offset: Int, length: Int, header: Header): Unit = {
@@ -73,7 +88,48 @@ private[remote] object AeronSource {
           envelope.byteBuffer.flip()
           onMessage(envelope)
         }
-      })
+      }) {
+    import Fragments._
+
+    private val maxMessageSize = pool.maximumPayload
+
+    // sessionId -> bytes accumulated so far for that session's in-progress fragmented message
+    private val accumulatedBytes = new java.util.HashMap[Integer, Integer]()
+    // sessions whose in-progress message was discarded for exceeding maxMessageSize; continuation
+    // fragments for these are dropped until the next BEGIN_FRAG fragment resets the session
+    private val discardingSessions = new java.util.HashSet[Integer]()
+
+    override def onFragment(buffer: DirectBuffer, offset: Int, length: Int, header: Header): Unit = {
+      val flags = header.flags()
+      val isBegin = (flags & BeginFragFlag) != 0
+      val isEnd = (flags & EndFragFlag) != 0
+      if (isBegin && isEnd) {
+        // unfragmented, single-fragment message: nothing to bound
+        super.onFragment(buffer, offset, length, header)
+      } else {
+        val sessionId = header.sessionId()
+        if (isBegin) {
+          discardingSessions.remove(sessionId)
+          accumulatedBytes.put(sessionId, length)
+          super.onFragment(buffer, offset, length, header)
+        } else if (discardingSessions.contains(sessionId)) {
+          // already discarded for this session; drop without growing the reassembly buffer
+        } else {
+          val previous: Int = accumulatedBytes.getOrDefault(sessionId, 0)
+          val total = previous + length
+          if (total > maxMessageSize) {
+            discardingSessions.add(sessionId)
+            accumulatedBytes.remove(sessionId)
+            freeSessionBuffer(sessionId)
+          } else {
+            accumulatedBytes.put(sessionId, total)
+            super.onFragment(buffer, offset, length, header)
+            if (isEnd) accumulatedBytes.remove(sessionId)
+          }
+        }
+      }
+    }
+  }
 
   trait AeronLifecycle {
     def onUnavailableImage(sessionId: Int): Unit
@@ -156,7 +212,14 @@ private[remote] class AeronSource(
         subscriberLoop()
       }
 
-      @tailrec private def subscriberLoop(): Unit = {
+      // Upper bound on how many consecutive fragments subscriberLoop will consume without either
+      // completing a message or exhausting the spin backoff. Without this bound a peer that keeps
+      // sending non-terminal fragments (e.g. BEGIN_FRAG followed by an endless stream of continuation
+      // fragments that never include END_FRAG) could keep fragmentsRead > 0 forever, so the tail
+      // recursion would never return and would permanently occupy this stage's dispatcher thread.
+      private val MaxFragmentsWithoutMessage = 4096
+
+      @tailrec private def subscriberLoop(fragmentsWithoutMessage: Int = 0): Unit = {
         messageHandler.reset()
         val fragmentsRead = subscription.poll(messageHandler.fragmentsHandler, 1)
         val msg = messageHandler.messageReceived
@@ -165,21 +228,27 @@ private[remote] class AeronSource(
           countBeforeDelegate += 1
           if (msg ne null)
             onMessage(msg)
+          else if (fragmentsWithoutMessage + 1 < MaxFragmentsWithoutMessage)
+            subscriberLoop(fragmentsWithoutMessage + 1) // recursive, read more fragments
           else
-            subscriberLoop() // recursive, read more fragments
+            delegateToTaskRunner() // bound reached: yield the thread instead of spinning forever
         } else {
           backoffCount -= 1
           if (backoffCount > 0) {
             Thread.onSpinWait()
             subscriberLoop() // recursive
           } else {
-            // delegate backoff to shared TaskRunner
-            flightRecorder.aeronSourceDelegateToTaskRunner(countBeforeDelegate)
-            delegatingToTaskRunner = true
-            delegateTaskStartTime = System.nanoTime()
-            taskRunner.command(addPollTask)
+            delegateToTaskRunner()
           }
         }
+      }
+
+      private def delegateToTaskRunner(): Unit = {
+        // delegate backoff to shared TaskRunner
+        flightRecorder.aeronSourceDelegateToTaskRunner(countBeforeDelegate)
+        delegatingToTaskRunner = true
+        delegateTaskStartTime = System.nanoTime()
+        taskRunner.command(addPollTask)
       }
 
       override def channelEndpointStatus(): Future[Long] = {
