@@ -24,18 +24,20 @@ import scala.util.{ Failure, Try }
 import org.apache.pekko
 import pekko.ConfigurationException
 import pekko.Done
-import pekko.actor.{ Actor, ActorRef, ActorSystem, PoisonPill, Props }
+import pekko.actor.{ Actor, ActorKilledException, ActorRef, ActorSystem, Kill, PoisonPill, Props }
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.Extension
 import pekko.actor.ExtensionId
 import pekko.actor.ExtensionIdProvider
 import pekko.actor.InvalidActorNameException
+import pekko.actor.OneForOneStrategy
 import pekko.actor.Status
-import pekko.stream.ActorMaterializerSpec.ActorWithMaterializer
+import pekko.actor.SupervisorStrategy
+import pekko.stream.ActorMaterializerSpec.{ ActorWithMaterializer, RestartingSupervisorParent }
 import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
 import pekko.stream.scaladsl.{ Keep, Sink, Source }
 import pekko.stream.testkit.{ StreamSpec, TestPublisher }
-import pekko.testkit.{ ImplicitSender, TestActorRef, TestProbe }
+import pekko.testkit.{ EventFilter, ImplicitSender, TestProbe }
 import pekko.testkit.TestKit
 
 import com.typesafe.config.ConfigFactory
@@ -162,51 +164,56 @@ class ActorMaterializerSpec extends StreamSpec with ImplicitSender {
 
     "not be shut down by a malformed Materialize message" in {
       val m = ActorMaterializer.create(system).asInstanceOf[PhasedFusingActorMaterializer]
+      try {
+        // a stream that keeps running for the duration of the test
+        val (promise, completed) = Source.maybe[Int].toMat(Sink.seq)(Keep.both).run()(m)
 
-      // a stream that keeps running for the duration of the test
-      val (promise, completed) = Source.maybe[Int].concat(Source(1 to 3)).toMat(Sink.seq)(Keep.both).run()(m)
+        m.supervisor ! StreamSupervisor.GetChildren
+        val childrenBefore = expectMsgType[StreamSupervisor.Children].children
+        childrenBefore should not be empty
 
-      m.supervisor ! StreamSupervisor.GetChildren
-      val childrenBefore = expectMsgType[StreamSupervisor.Children].children
-      childrenBefore should not be empty
+        m.supervisor ! StreamSupervisor.Materialize(Props.empty, "existing-child")
+        expectMsgType[ActorRef]
 
-      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "existing-child")
-      expectMsgType[ActorRef]
+        // every one of these makes `actorOf` throw inside the supervisor
+        m.supervisor ! StreamSupervisor.Materialize(Props.empty, "")
+        expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
+        m.supervisor ! StreamSupervisor.Materialize(Props.empty, "illegal name")
+        expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
+        m.supervisor ! StreamSupervisor.Materialize(Props.empty, "existing-child")
+        expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
+        m.supervisor ! StreamSupervisor.Materialize(Props.empty.withDispatcher("no.such.dispatcher"), "bad-dispatcher")
+        expectMsgType[Status.Failure].cause shouldBe a[ConfigurationException]
 
-      // every one of these makes `actorOf` throw inside the supervisor
-      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "")
-      expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
-      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "illegal name")
-      expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
-      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "existing-child")
-      expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
-      m.supervisor ! StreamSupervisor.Materialize(Props.empty.withDispatcher("no.such.dispatcher"), "bad-dispatcher")
-      expectMsgType[Status.Failure].cause shouldBe a[ConfigurationException]
+        // the supervisor was neither restarted nor stopped, so no running stream was torn down
+        m.supervisor ! StreamSupervisor.GetChildren
+        expectMsgType[StreamSupervisor.Children].children should contain allElementsOf childrenBefore
+        completed.isCompleted should ===(false)
 
-      // the supervisor was neither restarted nor stopped, so no running stream was torn down
-      m.supervisor ! StreamSupervisor.GetChildren
-      expectMsgType[StreamSupervisor.Children].children should contain allElementsOf childrenBefore
-      completed.isCompleted should ===(false)
+        // and the materializer is still fully usable
+        m.isShutdown should ===(false)
+        Source(1 to 5).runWith(Sink.seq)(m).futureValue should ===(1 to 5)
 
-      // and the materializer is still fully usable
-      m.isShutdown should ===(false)
-      Source(1 to 5).runWith(Sink.seq)(m).futureValue should ===(1 to 5)
-
-      promise.success(None)
-      completed.futureValue should ===(Seq(1, 2, 3))
-
-      m.shutdown()
+        promise.success(Some(1))
+        completed.futureValue should ===(Seq(1))
+      } finally m.shutdown()
     }
 
     "not latch the shutdown flag when its supervisor is restarted" in {
       val haveShutDown = new AtomicBoolean(false)
-      val supervisor =
-        TestActorRef[StreamSupervisor](
-          StreamSupervisor.props(ActorMaterializerSettings(system).toAttributes, haveShutDown))
+      val parent = system.actorOf(
+        Props(new RestartingSupervisorParent(haveShutDown, testActor))
+          .withDispatcher("pekko.test.stream-dispatcher"))
+      val supervisor = expectMsgType[ActorRef]
 
-      // the default `preRestart` calls `postStop()`, which used to latch the shutdown flag of a
-      // materializer whose supervisor is merely restarting and is still very much alive
-      supervisor.underlyingActor.preRestart(new RuntimeException("boom"), None)
+      // a restart runs `preRestart`, whose default implementation calls `postStop()` and would latch the
+      // shutdown flag of a materializer that is still very much alive
+      EventFilter[ActorKilledException](occurrences = 1).intercept {
+        supervisor ! Kill
+        // queued behind the restart, so a reply proves the supervisor came back up
+        supervisor ! StreamSupervisor.GetChildren
+        expectMsgType[StreamSupervisor.Children]
+      }
       haveShutDown.get() should ===(false)
 
       // an actual stop of the supervisor still marks the materializer as shut down
@@ -214,6 +221,8 @@ class ActorMaterializerSpec extends StreamSpec with ImplicitSender {
       supervisor ! PoisonPill
       expectTerminated(supervisor)
       haveShutDown.get() should ===(true)
+
+      system.stop(parent)
     }
 
     "report correctly if it has been shut down from the side" in {
@@ -242,6 +251,20 @@ object ActorMaterializerSpec {
       .runWith(Sink.onComplete(signal => {
         p.ref ! signal
       }))
+
+    def receive = Actor.emptyBehavior
+  }
+
+  /**
+   * Restarts its `StreamSupervisor` child on any failure, which the default decider would only do for
+   * exceptions it does not map to `Stop`. Reports the child to `probe` so the test can address it.
+   */
+  class RestartingSupervisorParent(haveShutDown: AtomicBoolean, probe: ActorRef) extends Actor {
+    override val supervisorStrategy: SupervisorStrategy =
+      OneForOneStrategy() { case _ => SupervisorStrategy.Restart }
+
+    probe ! context.actorOf(
+      StreamSupervisor.props(ActorAttributes.dispatcher("pekko.test.stream-dispatcher"), haveShutDown))
 
     def receive = Actor.emptyBehavior
   }
