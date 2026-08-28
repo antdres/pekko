@@ -239,7 +239,16 @@ private[pekko] class SubFusingActorMaterializerImpl(
 
   private var snapshotCollectors: Set[ActorRef] = Set.empty
 
-  private val securityLog = Logging.withMarker(this)
+  private val log = Logging.withMarker(this)
+
+  // the name comes off the message and reaches the log verbatim, so drop anything that could be used to
+  // forge additional log lines
+  private def sanitized(s: String): String =
+    if (s eq null) "null"
+    else {
+      val truncated = if (s.length > 256) s.substring(0, 256) else s
+      truncated.replaceAll("\\p{Cntrl}", "?")
+    }
 
   def receive: Receive = {
     case Materialize(props, name) =>
@@ -247,18 +256,18 @@ private[pekko] class SubFusingActorMaterializerImpl(
       // (InvalidActorNameException) and for props naming an unknown dispatcher (ConfigurationException).
       // Both are fully controlled by the sender of the message, so the failure is reported back to it
       // instead of being allowed to escape and fail this supervisor.
-      try {
-        val impl = context.actorOf(props, name)
-        sender() ! impl
-      } catch {
-        case NonFatal(cause) =>
-          securityLog.warning(
-            LogMarker.Security,
-            "Failed to materialize stream actor with name [{}]: {}",
-            name,
-            cause.getMessage)
-          sender() ! Status.Failure(cause)
-      }
+      val reply: Any =
+        try context.actorOf(props, name)
+        catch {
+          case NonFatal(cause) =>
+            log.warning(
+              LogMarker.Security,
+              "Failed to materialize stream actor with name [{}]: {}",
+              sanitized(name),
+              sanitized(cause.getMessage))
+            Status.Failure(cause)
+        }
+      sender() ! reply
     case GetChildren =>
       sender() ! Children(context.children.toSet)
     case GetChildrenSnapshots(timeout) =>
@@ -279,13 +288,22 @@ private[pekko] class SubFusingActorMaterializerImpl(
   /**
    * Same child cleanup as the default implementation, but without calling `postStop()`: a restart of this
    * supervisor is not a shutdown of the materializer, and latching `haveShutDown` here would permanently
-   * fail every subsequent materialization on a materializer that is still very much alive.
+   * fail every subsequent materialization on a materializer that is still very much alive. This means
+   * `postStop` runs only on a genuine stop, so any cleanup added there has to be repeated here.
    */
-  override def preRestart(reason: Throwable, message: Option[Any]): Unit =
-    context.children.foreach { child =>
+  override def preRestart(reason: Throwable, message: Option[Any]): Unit = {
+    val children = context.children
+    // the streams still die with the children, and without this their failures have no visible cause
+    if (children.nonEmpty)
+      log.warning(
+        "Restarting stream supervisor after [{}], aborting [{}] running stream(s)",
+        reason.getClass.getName,
+        children.size)
+    children.foreach { child =>
       context.unwatch(child)
       context.stop(child)
     }
+  }
 
   override def postStop(): Unit = haveShutDown.set(true)
 }
