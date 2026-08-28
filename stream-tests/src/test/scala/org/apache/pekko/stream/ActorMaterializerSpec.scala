@@ -13,6 +13,8 @@
 
 package org.apache.pekko.stream
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 import scala.annotation.nowarn
 import scala.concurrent.Await
 import scala.concurrent.Future
@@ -20,17 +22,20 @@ import scala.concurrent.duration._
 import scala.util.{ Failure, Try }
 
 import org.apache.pekko
+import pekko.ConfigurationException
 import pekko.Done
-import pekko.actor.{ Actor, ActorSystem, PoisonPill, Props }
+import pekko.actor.{ Actor, ActorRef, ActorSystem, PoisonPill, Props }
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.Extension
 import pekko.actor.ExtensionId
 import pekko.actor.ExtensionIdProvider
+import pekko.actor.InvalidActorNameException
+import pekko.actor.Status
 import pekko.stream.ActorMaterializerSpec.ActorWithMaterializer
 import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
-import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.scaladsl.{ Keep, Sink, Source }
 import pekko.stream.testkit.{ StreamSpec, TestPublisher }
-import pekko.testkit.{ ImplicitSender, TestProbe }
+import pekko.testkit.{ ImplicitSender, TestActorRef, TestProbe }
 import pekko.testkit.TestKit
 
 import com.typesafe.config.ConfigFactory
@@ -153,6 +158,62 @@ class ActorMaterializerSpec extends StreamSpec with ImplicitSender {
       p.expectMsg("hello")
       a ! PoisonPill
       val Failure(_) = p.expectMsgType[Try[Done]]: @unchecked
+    }
+
+    "not be shut down by a malformed Materialize message" in {
+      val m = ActorMaterializer.create(system).asInstanceOf[PhasedFusingActorMaterializer]
+
+      // a stream that keeps running for the duration of the test
+      val (promise, completed) = Source.maybe[Int].concat(Source(1 to 3)).toMat(Sink.seq)(Keep.both).run()(m)
+
+      m.supervisor ! StreamSupervisor.GetChildren
+      val childrenBefore = expectMsgType[StreamSupervisor.Children].children
+      childrenBefore should not be empty
+
+      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "existing-child")
+      expectMsgType[ActorRef]
+
+      // every one of these makes `actorOf` throw inside the supervisor
+      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "")
+      expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
+      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "illegal name")
+      expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
+      m.supervisor ! StreamSupervisor.Materialize(Props.empty, "existing-child")
+      expectMsgType[Status.Failure].cause shouldBe an[InvalidActorNameException]
+      m.supervisor ! StreamSupervisor.Materialize(Props.empty.withDispatcher("no.such.dispatcher"), "bad-dispatcher")
+      expectMsgType[Status.Failure].cause shouldBe a[ConfigurationException]
+
+      // the supervisor was neither restarted nor stopped, so no running stream was torn down
+      m.supervisor ! StreamSupervisor.GetChildren
+      expectMsgType[StreamSupervisor.Children].children should contain allElementsOf childrenBefore
+      completed.isCompleted should ===(false)
+
+      // and the materializer is still fully usable
+      m.isShutdown should ===(false)
+      Source(1 to 5).runWith(Sink.seq)(m).futureValue should ===(1 to 5)
+
+      promise.success(None)
+      completed.futureValue should ===(Seq(1, 2, 3))
+
+      m.shutdown()
+    }
+
+    "not latch the shutdown flag when its supervisor is restarted" in {
+      val haveShutDown = new AtomicBoolean(false)
+      val supervisor =
+        TestActorRef[StreamSupervisor](
+          StreamSupervisor.props(ActorMaterializerSettings(system).toAttributes, haveShutDown))
+
+      // the default `preRestart` calls `postStop()`, which used to latch the shutdown flag of a
+      // materializer whose supervisor is merely restarting and is still very much alive
+      supervisor.underlyingActor.preRestart(new RuntimeException("boom"), None)
+      haveShutDown.get() should ===(false)
+
+      // an actual stop of the supervisor still marks the materializer as shut down
+      watch(supervisor)
+      supervisor ! PoisonPill
+      expectTerminated(supervisor)
+      haveShutDown.get() should ===(true)
     }
 
     "report correctly if it has been shut down from the side" in {

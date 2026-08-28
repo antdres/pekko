@@ -19,12 +19,15 @@ import scala.annotation.nowarn
 import scala.collection.immutable
 import scala.concurrent.ExecutionContextExecutor
 import scala.concurrent.duration._
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.actor._
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.dispatch.Dispatchers
+import pekko.event.LogMarker
+import pekko.event.Logging
 import pekko.event.LoggingAdapter
 import pekko.pattern.StatusReply
 import pekko.stream._
@@ -236,10 +239,26 @@ private[pekko] class SubFusingActorMaterializerImpl(
 
   private var snapshotCollectors: Set[ActorRef] = Set.empty
 
+  private val securityLog = Logging.withMarker(this)
+
   def receive: Receive = {
     case Materialize(props, name) =>
-      val impl = context.actorOf(props, name)
-      sender() ! impl
+      // `actorOf` fails synchronously for a name that is empty, illegal or already taken by another child
+      // (InvalidActorNameException) and for props naming an unknown dispatcher (ConfigurationException).
+      // Both are fully controlled by the sender of the message, so the failure is reported back to it
+      // instead of being allowed to escape and fail this supervisor.
+      try {
+        val impl = context.actorOf(props, name)
+        sender() ! impl
+      } catch {
+        case NonFatal(cause) =>
+          securityLog.warning(
+            LogMarker.Security,
+            "Failed to materialize stream actor with name [{}]: {}",
+            name,
+            cause.getMessage)
+          sender() ! Status.Failure(cause)
+      }
     case GetChildren =>
       sender() ! Children(context.children.toSet)
     case GetChildrenSnapshots(timeout) =>
@@ -256,6 +275,17 @@ private[pekko] class SubFusingActorMaterializerImpl(
     case CollectorCompleted(collector) =>
       snapshotCollectors -= collector
   }
+
+  /**
+   * Same child cleanup as the default implementation, but without calling `postStop()`: a restart of this
+   * supervisor is not a shutdown of the materializer, and latching `haveShutDown` here would permanently
+   * fail every subsequent materialization on a materializer that is still very much alive.
+   */
+  override def preRestart(reason: Throwable, message: Option[Any]): Unit =
+    context.children.foreach { child =>
+      context.unwatch(child)
+      context.stop(child)
+    }
 
   override def postStop(): Unit = haveShutDown.set(true)
 }
