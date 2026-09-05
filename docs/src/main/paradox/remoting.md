@@ -182,6 +182,14 @@ be delivered just fine.
 
 ## Creating Actors Remotely
 
+@@@ note
+
+Remote creation (remote deployment) is only enabled when Pekko Cluster is used, or when
+`pekko.remote.use-unsafe-remote-features-outside-cluster = on` is configured on both the deploying and the
+deploying-onto system. See @ref:[Remote Deployment](remote-security.md#remote-deployment-security).
+
+@@@
+
 If you want to use the creation functionality in Pekko remoting you have to further amend the
 `application.conf` file in the following way (only showing deployment section):
 
@@ -290,6 +298,10 @@ should not allow others to remote deploy onto it. The full settings section may 
 @@snip [RemoteDeploymentAllowListSpec.scala](/remote/src/test/scala/org/apache/pekko/remote/classic/RemoteDeploymentAllowListSpec.scala) { #allow-list-config }
 
 Actor classes not included in the allow list will not be allowed to be remote deployed onto this system.
+
+The allow list narrows down an already enabled remote deployment; it does not enable it. A system that neither uses
+Pekko Cluster nor sets `pekko.remote.use-unsafe-remote-features-outside-cluster = on` rejects all inbound remote
+deployment requests, see @ref:[Remote Deployment](remote-security.md#remote-deployment-security).
 
 ## Lifecycle and Failure Recovery Model
 

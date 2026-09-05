@@ -197,6 +197,14 @@ Alternatively, an actor can look up another located at a known path using
 
 In the next sections the two alternatives are described in detail.
 
+@@@ note
+
+Remote creation (remote deployment) is only enabled when Pekko Cluster is used, or when
+`pekko.remote.use-unsafe-remote-features-outside-cluster = on` is configured on both the deploying and the
+deploying-onto system. See @ref:[Remote Deployment](remote-security.md#remote-deployment-security).
+
+@@@
+
 ### Looking up Remote Actors
 
 @apidoc[actorSelection(path)](actor.ActorRefFactory) {scala="#actorSelection(path:String):org.apache.pekko.actor.ActorSelection" java="#actorSelection(java.lang.String)"} will obtain an @apidoc[actor.ActorSelection] to an Actor on a remote node, e.g.:
@@ -275,6 +283,10 @@ See @ref:[Remote Security](remote-security.md) for security considerations for P
 
 See @ref:[Configuring SSL/TLS for Pekko Remoting](remote-security.md#remote-tls). For Kubernetes deployments, also see
 @ref:[mTLS with rotated certificates in Kubernetes](remote-security.md#mtls-with-rotated-certificates-in-kubernetes).
+
+### Remote Deployment
+
+See @ref:[Remote Deployment](remote-security.md#remote-deployment-security).
 
 ### Untrusted Mode
 

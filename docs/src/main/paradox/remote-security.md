@@ -359,6 +359,49 @@ spec:
           secretName: my-service-pekko-tls-certificate
 ```
 
+<a id="remote-deployment-security"></a>
+## Remote Deployment
+
+Remote deployment lets a peer ask this system to instantiate an actor, choosing the actor class, its constructor
+arguments, its supervisor, its router configuration and its dispatcher. The class has to be on this system's
+classpath (remote deployment is *not* remote code loading), but any actor whose construction or message handling has
+side effects can be started with peer-chosen parameters, and a peer can create an unbounded number of actors.
+
+For that reason remote watch and remote deployment are only enabled when @ref:[Pekko Cluster](typed/cluster.md) is
+used. Without Cluster they have to be opted into explicitly:
+
+```
+pekko.remote.use-unsafe-remote-features-outside-cluster = on
+```
+
+For remote deployment the setting applies in both directions: a node that has it `off` and does not use Cluster
+neither deploys actors on other nodes nor accepts deployments that other nodes request on it. Remote watch is only
+gated on the watching side — a peer can still watch actors on a node that has the setting `off`.
+
+While this setting is `off` (the default) and Cluster is not used, inbound remote deployment requests are dropped and
+logged at `WARNING` level with a security marker, naming the requested actor class and the supervisor the peer asked
+for.
+
+With the setting turned `on` and Cluster not in use, every actor created on behalf of a peer is logged at `INFO` level
+with a security marker, so that peer-initiated actor creation can be audited. When Cluster is used, remote deployment
+is ordinary traffic between members — one deployment per remote deployed routee, for instance — and is logged at
+`DEBUG` level instead.
+
+Remote deployment can be narrowed further with `pekko.remote.deployment.enable-allow-list`, which restricts it to a
+configured set of actor classes. The setting applies to both Artery and classic remoting; see
+@ref:[Remote deployment allow list](remoting.md#remote-deployment-allow-list) for a full example. The allow list
+restricts an enabled remote deployment, it does not enable it.
+
+@@@ warning
+
+This setting controls whether remote deployment is enabled at all; it does not authenticate the peer that requests it.
+A system that uses Cluster, or that has the setting above turned `on`, accepts remote deployment from any peer that
+completes the remoting handshake, including a peer that is not a member of the cluster. Restrict who can reach the
+remoting port with network security and @ref:[TLS with mutual authentication](#remote-tls), and restrict what can be
+deployed with the allow list.
+
+@@@
+
 ## Untrusted Mode
 
 As soon as an actor system can connect to another remotely, it may in principle

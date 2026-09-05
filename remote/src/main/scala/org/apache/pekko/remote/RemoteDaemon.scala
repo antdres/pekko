@@ -91,6 +91,15 @@ private[pekko] class RemoteSystemDaemon(
     else Set.empty
   }
 
+  // Remote deployment is only enabled when Pekko Cluster is used or when it has explicitly been opted
+  // into with `pekko.remote.use-unsafe-remote-features-outside-cluster`. This is the same condition as
+  // `RemoteActorRefProvider.hasClusterOrUseUnsafe`, which gates deploying actors on other nodes, and
+  // is its counterpart for deployments that other nodes request on this node. It decides whether
+  // remote deployment is enabled at all, it does not authenticate the peer that requests it.
+  private val remoteDeploymentEnabled: Boolean =
+    system.settings.HasCluster ||
+    system.settings.config.getBoolean("pekko.remote.use-unsafe-remote-features-outside-cluster")
+
   @tailrec private def addChildParentNeedsWatch(parent: ActorRef, child: ActorRef): Boolean =
     parent2children.get(parent) match {
       case null =>
@@ -175,6 +184,16 @@ private[pekko] class RemoteSystemDaemon(
             case DaemonMsgCreate(_, _, path, _) if untrustedMode =>
               log.debug("does not accept deployments (untrusted) for [{}]", path) // TODO add security marker?
 
+            case DaemonMsgCreate(props, _, path, supervisor) if !remoteDeploymentEnabled =>
+              log.warning(
+                LogMarker.Security,
+                "Ignoring command to create remote deployed Actor of class [{}] at [{}] supervised by [{}]: " +
+                "remote deployment is disabled because Pekko Cluster is not used and " +
+                "'pekko.remote.use-unsafe-remote-features-outside-cluster' is 'off'.",
+                props.clazz.getName,
+                logSafe(path),
+                supervisor.path)
+
             case DaemonMsgCreate(props, deploy, path, supervisor) if allowListEnabled =>
               val name = props.clazz.getCanonicalName
               if (remoteDeploymentAllowList.contains(name))
@@ -242,6 +261,31 @@ private[pekko] class RemoteSystemDaemon(
       case NonFatal(e) => log.error(e, "exception while processing remote command [{}] from [{}]", msg, sender)
     }
 
+  // A rejected path has not been through `ActorPathExtractor` yet, so it is still the raw string from
+  // the peer. Keep it from breaking up, reordering or forging log lines.
+  private def logSafe(wirePath: String): String = {
+    def unsafeInLog(c: Char): Boolean = {
+      val category = Character.getType(c)
+      // CONTROL covers CR and LF, FORMAT the bidi overrides, and a legal actor path contains none of these
+      category == Character.CONTROL || category == Character.FORMAT ||
+      category == Character.LINE_SEPARATOR || category == Character.PARAGRAPH_SEPARATOR
+    }
+
+    val truncated = if (wirePath.length > 256) wirePath.take(256) + "..." else wirePath
+    truncated.map(c => if (unsafeInLog(c)) '?' else c)
+  }
+
+  private def logDeploymentAccepted(props: Props, path: ActorPath, supervisor: ActorRef): Unit = {
+    // the supervisor is chosen by the peer, it is not an authenticated origin of the command
+    val template = "Created remote deployed Actor of class [{}] at [{}] supervised by [{}]"
+    val actorClass = props.clazz.getName
+    // Without Cluster, remote deployment is the opt-in unsafe feature and every actor that a peer has
+    // created here is worth auditing. With Cluster it is ordinary traffic between members - one
+    // deployment per remote deployed routee, for instance - which would only flood the default logs.
+    if (system.settings.HasCluster) log.debug(LogMarker.Security, template, actorClass, path, supervisor.path)
+    else log.info(LogMarker.Security, template, actorClass, path, supervisor.path)
+  }
+
   private def doCreateActor(message: DaemonMsg, props: Props, deploy: Deploy, path: String, supervisor: ActorRef) = {
     path match {
       case ActorPathExtractor(_, elems) if elems.nonEmpty && elems.head == "remote" =>
@@ -273,6 +317,7 @@ private[pekko] class RemoteSystemDaemon(
         }
         if (isTerminating)
           log.error("Skipping [{}] to RemoteSystemDaemon on [{}] while terminating", message, p.address)
+        else logDeploymentAccepted(props, p, supervisor)
       case _ =>
         log.debug("remote path does not match path from message [{}]", message)
     }
