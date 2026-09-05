@@ -168,6 +168,8 @@ private[pekko] class RemoteActorRefProvider(
 
   val remoteSettings: RemoteSettings = new RemoteSettings(settings.config)
 
+  // `RemoteSystemDaemon.remoteDeploymentEnabled` evaluates the same condition for the deployments that
+  // other nodes request on this node, keep the two in sync.
   private[pekko] final val hasClusterOrUseUnsafe =
     settings.HasCluster || remoteSettings.UseUnsafeRemoteFeaturesWithoutCluster
 

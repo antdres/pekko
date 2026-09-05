@@ -33,3 +33,22 @@ were a few mistakes in the Java API where Scala classes leaked into some of the 
 An example is in the Scala DSL for Flow and Source, the `watchTermination` function call no longer needs an empty param
 list before a second param list. Instead of `watchTermination(){ ... }`, you now must use `watchTermination{ ... }`.
 ([PR2378](https://github.com/apache/pekko/pull/2378))
+
+### Inbound remote deployment honours `use-unsafe-remote-features-outside-cluster`
+
+In Pekko 1.x, `pekko.remote.use-unsafe-remote-features-outside-cluster` only stopped a node from deploying actors on
+*other* nodes. A node that did not use Pekko Cluster still accepted remote deployment requests that other nodes sent
+to it, even with the setting at its default `off`. In Pekko 2.x the setting is honoured in both directions: a node
+that neither uses Cluster nor sets it to `on` now drops inbound remote deployment requests and logs them with a
+security marker.
+
+If you use remote deployment without Pekko Cluster, set
+
+```
+pekko.remote.use-unsafe-remote-features-outside-cluster = on
+```
+
+on the node that is deployed *onto* as well as on the node that deploys. If only the deploying node has it enabled,
+the target drops the request and logs it with a security marker; the deploying node gets an `ActorRef` for an actor
+that was never created, and sees it terminate shortly afterwards instead of receiving replies. See
+@ref:[Remote Deployment](../remote-security.md#remote-deployment-security).
