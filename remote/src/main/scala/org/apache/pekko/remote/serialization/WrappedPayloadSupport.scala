@@ -99,11 +99,14 @@ private[pekko] object WrappedPayloadSupport {
         // underlying payload serializer handles byte buffers
         val buffer = payload.getEnclosedMessage.asReadOnlyByteBuffer()
         buffer.order(ByteOrder.LITTLE_ENDIAN)
-        serializer.fromBinary(buffer, manifest)
+        // the payload may itself be a wrapper message, so the nesting depth must be bounded
+        serialization.withNestedDeserializationDepthCheck(serializer.fromBinary(buffer, manifest))
       case serializer: SerializerWithStringManifest =>
-        serializer.fromBinary(payload.getEnclosedMessage.toByteArray, manifest)
+        // the payload may itself be a wrapper message, so the nesting depth must be bounded
+        serialization.withNestedDeserializationDepthCheck(
+          serializer.fromBinary(payload.getEnclosedMessage.toByteArray, manifest))
       case _ =>
-        // only old class based manifest serializers?
+        // only old class based manifest serializers? depth is checked in Serialization.deserialize
         serialization.deserialize(payload.getEnclosedMessage.toByteArray, payload.getSerializerId, manifest).get
     }
   }

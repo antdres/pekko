@@ -96,6 +96,8 @@ class ConfigSpec extends PekkoSpec(ConfigFactory.defaultReference(ActorSystem.fi
 
         getBoolean("pekko.actor.allow-java-serialization") should ===(false)
         settings.AllowJavaSerialization should ===(false)
+
+        getInt("pekko.serialization.max-nested-deserialization-depth") should ===(100)
       }
 
       {

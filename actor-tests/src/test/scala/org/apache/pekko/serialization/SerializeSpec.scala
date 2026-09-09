@@ -705,3 +705,118 @@ private[pekko] class Constructor7Serializer(
     @nowarn("msg=never used") system: ClassicActorSystemProvider,
     @nowarn("msg=never used") binding: String)
     extends ConstructorSerializer { override def identifier = 100007 }
+
+object NestedDeserializationDepthSpec {
+
+  val config = """
+    pekko.actor {
+      serializers {
+        nested = "org.apache.pekko.serialization.NestedPayloadSerializer"
+      }
+      serialization-bindings {
+        "org.apache.pekko.serialization.NestedDeserializationDepthSpec$Nested" = nested
+      }
+    }
+  """
+
+  /**
+   * A message that wraps `depth` more messages of the same kind, like the wrapper messages that
+   * carry a payload that is serialized with another serializer.
+   */
+  final case class Nested(depth: Int)
+}
+
+class NestedDeserializationDepthSpec extends PekkoSpec(NestedDeserializationDepthSpec.config) {
+  import NestedDeserializationDepthSpec.Nested
+
+  private val serialization = SerializationExtension(system)
+  private val serializerId = serialization.findSerializerFor(Nested(0)).identifier
+  private val maxDepth = serialization.maxNestedDeserializationDepth
+
+  // deserializing Nested(n) re-enters the serialization infrastructure n times, and together
+  // with the outermost deserialization that is a nesting depth of n + 1
+  private def deserializeNested(depth: Int): Nested =
+    serialization.deserialize(serialization.serialize(Nested(depth)).get, serializerId, "nested").get match {
+      case nested: Nested => nested
+    }
+
+  private def deserializeNestedFromByteBuffer(depth: Int): Nested = {
+    val buffer = ByteBuffer.wrap(serialization.serialize(Nested(depth)).get)
+    serialization.deserializeByteBuffer(buffer, serializerId, "nested") match {
+      case nested: Nested => nested
+    }
+  }
+
+  "Serialization" must {
+
+    "deserialize payloads nested up to the configured maximum depth" in {
+      deserializeNested(maxDepth - 1) should ===(Nested(maxDepth - 1))
+    }
+
+    "not deserialize payloads nested deeper than the configured maximum depth" in {
+      val exception = intercept[NotSerializableException] {
+        deserializeNested(maxDepth)
+      }
+      exception.getMessage should include("maximum nested deserialization depth")
+    }
+
+    "deserialize payloads from a ByteBuffer nested up to the configured maximum depth" in {
+      deserializeNestedFromByteBuffer(maxDepth - 1) should ===(Nested(maxDepth - 1))
+    }
+
+    "not deserialize payloads from a ByteBuffer nested deeper than the configured maximum depth" in {
+      val exception = intercept[NotSerializableException] {
+        deserializeNestedFromByteBuffer(maxDepth)
+      }
+      exception.getMessage should include("maximum nested deserialization depth")
+    }
+
+    "not let a failed deeply nested deserialization affect the next deserialization on the same thread" in {
+      intercept[NotSerializableException] {
+        deserializeNested(maxDepth)
+      }
+      deserializeNested(maxDepth - 1) should ===(Nested(maxDepth - 1))
+    }
+  }
+}
+
+/**
+ * Unwraps one nesting level at a time by re-entering the serialization infrastructure for the
+ * wrapped payload, like the serializers for wrapper messages do. `Nested(n)` is serialized as `n`
+ * bytes, so the nesting level is the number of bytes.
+ */
+private[pekko] class NestedPayloadSerializer(system: ExtendedActorSystem)
+    extends SerializerWithStringManifest
+    with ByteBufferSerializer {
+  import NestedDeserializationDepthSpec.Nested
+
+  private lazy val serialization = SerializationExtension(system)
+
+  override def identifier: Int = 100008
+
+  override def manifest(o: AnyRef): String = "nested"
+
+  override def toBinary(o: AnyRef): Array[Byte] = o match {
+    case Nested(depth) => new Array[Byte](depth)
+    case _             => throw new NotSerializableException(s"Cannot serialize [$o]")
+  }
+
+  override def toBinary(o: AnyRef, buf: ByteBuffer): Unit = buf.put(toBinary(o))
+
+  override def fromBinary(bytes: Array[Byte], manifest: String): AnyRef =
+    if (bytes.isEmpty) Nested(0)
+    else unwrap(serialization.deserialize(bytes.dropRight(1), identifier, manifest).get)
+
+  override def fromBinary(buf: ByteBuffer, manifest: String): AnyRef =
+    if (!buf.hasRemaining) Nested(0)
+    else {
+      val wrapped = buf.slice()
+      wrapped.limit(wrapped.remaining() - 1)
+      unwrap(serialization.deserializeByteBuffer(wrapped, identifier, manifest))
+    }
+
+  private def unwrap(payload: AnyRef): AnyRef = payload match {
+    case Nested(depth) => Nested(depth + 1)
+    case other         => throw new NotSerializableException(s"Unexpected nested payload [$other]")
+  }
+}

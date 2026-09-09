@@ -48,6 +48,24 @@ object Serialization {
    */
   @InternalApi private[pekko] val currentTransportInformation = new DynamicVariable[Information](null)
 
+  /**
+   * INTERNAL API: Mutable holder of the current nested deserialization depth of one thread,
+   * see [[Serialization#withNestedDeserializationDepthCheck]].
+   */
+  private final class NestedDeserializationDepth {
+    var value: Int = 0
+  }
+
+  /**
+   * INTERNAL API: Deserialization of one message is performed synchronously on one thread, so the
+   * nesting depth can be tracked in a thread local. It is shared by all `ActorSystem`s of the JVM
+   * on purpose, because the resource that it protects, the thread stack, is shared as well.
+   */
+  private val nestedDeserializationDepth: ThreadLocal[NestedDeserializationDepth] =
+    new ThreadLocal[NestedDeserializationDepth] {
+      override def initialValue(): NestedDeserializationDepth = new NestedDeserializationDepth
+    }
+
   class Settings(val config: Config) {
     val Serializers: Map[String, String] = configToMap(config.getConfig("pekko.actor.serializers"))
     val SerializationBindings: Map[String, String] = {
@@ -168,6 +186,47 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
   }
 
   /**
+   * INTERNAL API: Maximum number of nested deserialization steps that one message may trigger,
+   * from configuration `pekko.serialization.max-nested-deserialization-depth`.
+   */
+  @InternalApi private[pekko] val maxNestedDeserializationDepth: Int = {
+    val depth = settings.config.getInt("pekko.serialization.max-nested-deserialization-depth")
+    require(depth > 0, "pekko.serialization.max-nested-deserialization-depth must be > 0")
+    depth
+  }
+
+  /**
+   * INTERNAL API: Runs `f`, which deserializes one payload, with the nested deserialization depth
+   * of the current thread incremented by one.
+   *
+   * Serializers of wrapper messages deserialize the wrapped payload by re-entering the serialization
+   * infrastructure, and the nesting depth of such payloads is decided by the sender of the message.
+   * Without this guard a deeply nested message from a malicious or broken peer would recurse until the
+   * thread stack is exhausted, and the resulting `StackOverflowError` is not `NonFatal`, so it would
+   * fail the stream that deserializes the message instead of only failing that message.
+   *
+   * @throws java.io.NotSerializableException if the configured depth limit would be exceeded
+   */
+  @InternalApi
+  @throws(classOf[NotSerializableException])
+  private[pekko] def withNestedDeserializationDepthCheck[T](f: => T): T = {
+    // kept small so that it can be inlined and the by-name closure scalar replaced, this is also
+    // used from deserializeByteBuffer, which is supposed to be allocation free
+    val depth = Serialization.nestedDeserializationDepth.get()
+    val newDepth = depth.value + 1
+    if (newDepth > maxNestedDeserializationDepth) throwTooDeeplyNested()
+    depth.value = newDepth
+    try f
+    finally depth.value = newDepth - 1
+  }
+
+  private def throwTooDeeplyNested(): Nothing =
+    throw new NotSerializableException(
+      s"Exceeded the maximum nested deserialization depth [$maxNestedDeserializationDepth]. " +
+      "The message is malformed or malicious. If such nesting is expected the limit can be raised " +
+      "with configuration pekko.serialization.max-nested-deserialization-depth.")
+
+  /**
    * Serializes the given AnyRef/java.lang.Object according to the Serialization configuration
    * to either an Array of Bytes or an Exception if one was thrown.
    */
@@ -203,27 +262,29 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
     }
 
     withTransportInformation { () =>
-      serializer match {
-        case s2: SerializerWithStringManifest => s2.fromBinary(bytes, manifest)
-        case s1                               =>
-          if (manifest == "")
-            s1.fromBinary(bytes, None)
-          else {
-            val cache = manifestCache.get
-            cache.get(manifest) match {
-              case Some(cachedClassManifest) => s1.fromBinary(bytes, cachedClassManifest)
-              case None                      =>
-                system.dynamicAccess.getClassFor[AnyRef](manifest) match {
-                  case Success(classManifest) =>
-                    val classManifestOption: Option[Class[?]] = Some(classManifest)
-                    updateCache(cache, manifest, classManifestOption)
-                    s1.fromBinary(bytes, classManifestOption)
-                  case Failure(_) =>
-                    throw new NotSerializableException(
-                      s"Cannot find manifest class [$manifest] for serializer with id [${serializer.identifier}].")
-                }
+      withNestedDeserializationDepthCheck {
+        serializer match {
+          case s2: SerializerWithStringManifest => s2.fromBinary(bytes, manifest)
+          case s1                               =>
+            if (manifest == "")
+              s1.fromBinary(bytes, None)
+            else {
+              val cache = manifestCache.get
+              cache.get(manifest) match {
+                case Some(cachedClassManifest) => s1.fromBinary(bytes, cachedClassManifest)
+                case None                      =>
+                  system.dynamicAccess.getClassFor[AnyRef](manifest) match {
+                    case Success(classManifest) =>
+                      val classManifestOption: Option[Class[?]] = Some(classManifest)
+                      updateCache(cache, manifest, classManifestOption)
+                      s1.fromBinary(bytes, classManifestOption)
+                    case Failure(_) =>
+                      throw new NotSerializableException(
+                        s"Cannot find manifest class [$manifest] for serializer with id [${serializer.identifier}].")
+                  }
+              }
             }
-          }
+        }
       }
     }
   }
@@ -253,10 +314,13 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
 
       serializer match {
         case ser: ByteBufferSerializer =>
-          ser.fromBinary(buf, manifest)
+          withNestedDeserializationDepthCheck {
+            ser.fromBinary(buf, manifest)
+          }
         case _ =>
           val bytes = new Array[Byte](buf.remaining())
           buf.get(bytes)
+          // depth is checked in deserializeByteArray
           deserializeByteArray(bytes, serializer, manifest)
       }
     } finally Serialization.currentTransportInformation.value = oldInfo
@@ -268,7 +332,7 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
    */
   def deserialize[T](bytes: Array[Byte], clazz: Class[T]): Try[T] = {
     withTransportInformation { () =>
-      Try(serializerFor(clazz).fromBinary(bytes, Some(clazz)).asInstanceOf[T])
+      Try(withNestedDeserializationDepthCheck(serializerFor(clazz).fromBinary(bytes, Some(clazz)).asInstanceOf[T]))
     }
   }
 

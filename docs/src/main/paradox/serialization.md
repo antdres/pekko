@@ -216,6 +216,24 @@ shaded in the `pekko-protobuf-v3` artifact so that applications can use another 
 
 Applications should use standard Protobuf dependency and not `pekko-protobuf-v3`.
 
+## Nested payloads
+
+Serializers for wrapper messages, such as the ones that Pekko uses for remoting, cluster and persistence,
+deserialize the wrapped payload by calling the serialization infrastructure again. The nesting depth of such
+payloads is decided by the sender of the message, so a malformed or malicious message could otherwise nest
+payloads deep enough to exhaust the thread stack while it is deserialized. Deserialization of a message that
+nests deeper than the following limit is therefore aborted with a `NotSerializableException`, which is treated
+like any other deserialization failure, for remote messages that means that the message is dropped.
+
+```ruby
+pekko.serialization.max-nested-deserialization-depth = 100
+```
+
+The default is well above the nesting depth that Pekko itself uses, and only needs to be raised if an
+application has its own wrapper messages that nest deeper than that. Raise it by as little as possible,
+because the protection that it gives is lost once the limit is above the number of nesting levels that
+fit on the thread stack.
+
 ## Java serialization
 
 Java serialization is known to be slow and [prone to attacks](https://docs.oracle.com/en/java/javase/25/core/addressing-serialization-vulnerabilities.html")
